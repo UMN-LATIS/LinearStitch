@@ -6,13 +6,48 @@ import os
 import statistics
 import subprocess
 from collections.abc import Callable
+from datetime import datetime
 from os.path import isdir, isfile, join
 from string import Template
-from subprocess import DEVNULL
+from tempfile import TemporaryDirectory
+from time import monotonic
+
+from PIL import Image
 
 from ..config import Settings
 
 MessageCallback = Callable[[str], None]
+
+
+def _run_stacker(
+    command: str,
+    log_path: str,
+    label: str,
+    emit: MessageCallback,
+    *,
+    shell: bool = False,
+) -> None:
+    """Keep process output on disk, including diagnostics from unsuccessful exits."""
+    emit(f"{label}; log: {log_path}\n{command}")
+    with open(log_path, "a+b") as log:
+        log.write(f"\n[{datetime.now().astimezone().isoformat()}] {label}\n{command}\n".encode())
+        log.flush()
+        output_start = log.tell()
+        started = monotonic()
+        try:
+            result = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, shell=shell)
+        except OSError as error:
+            message = f"{label}: could not launch process: {error}; log: {log_path}"
+            log.write(f"{message}\n".encode())
+            raise RuntimeError(message) from error
+        message = f"{label}: Exit code: {result.returncode} ({monotonic() - started:.1f}s)"
+        log.write(f"\n{message}\n".encode())
+        log.flush()
+        emit(message)
+        if result.returncode != 0:
+            log.seek(max(output_start, log.tell() - 8192))
+            diagnostics = log.read().decode("utf-8", errors="replace")
+            raise RuntimeError(f"{message}; log: {log_path}\n{diagnostics}")
 
 
 def stack_zerene(folder: str, settings: Settings, echo: MessageCallback | None = None) -> None:
@@ -53,17 +88,18 @@ def stack_zerene(folder: str, settings: Settings, echo: MessageCallback | None =
         .replace("{{script}}", xml_file)
     )
 
-    subprocess.call(command_line, stdout=DEVNULL, stderr=subprocess.STDOUT)
+    _run_stacker(command_line, join(folder, "_zerene.log"), "Zerene", echo or print)
 
 
 def stack_focus_stack(
     folder: str, settings: Settings, echo: MessageCallback | None = None
 ) -> None:
-    """Run FocusStack over every child stack folder of ``folder``."""
+    """Run FocusStack, retrying each failed column once before rejecting the core."""
 
     emit = echo or print
     only_folders = [f for f in os.listdir(folder) if isdir(join(folder, f))]
     only_folders.sort()
+    log_path = join(folder, "_focus-stack.log")
     for stack_folder in only_folders:
         focus_stack_install = settings.values["FocusStackInstall"]
         input_path = ""
@@ -76,7 +112,7 @@ def stack_focus_stack(
             files.sort()
             only_jpegs = [jpg for jpg in files if jpg.lower().endswith(".jpg")]
             if len(only_jpegs) < 1:
-                continue
+                raise RuntimeError(f"No JPG inputs for FocusStack column: {join(folder, stack_folder)}")
             file_sizes = [
                 os.path.getsize(folder + "/" + stack_folder + "/" + file)
                 for file in only_jpegs
@@ -88,13 +124,35 @@ def stack_focus_stack(
         else:
             input_path = '"' + folder + "/" + stack_folder + "/" + '"' + "*[jJ][pP][gG]"
 
-        command_line = (
-            settings.values["FocusStackLaunchPath"]
-            .replace("{{Install}}", focus_stack_install)
-            .replace("{{folderPath}}", input_path)
-            .replace("{{outputPath}}", folder + "/" + stack_folder + ".jpg")
-        )
-        emit(command_line)
-        subprocess.call(
-            command_line, stdout=DEVNULL, stderr=subprocess.STDOUT, shell=True
-        )
+        # A fresh temporary output prevents an earlier run from hiding a failed stack.
+        with TemporaryDirectory(prefix=".focus-stack-", dir=folder) as temporary:
+            output_path = join(temporary, stack_folder + ".jpg")
+            command_line = (
+                settings.values["FocusStackLaunchPath"]
+                .replace("{{Install}}", focus_stack_install)
+                .replace("{{folderPath}}", input_path)
+                .replace("{{outputPath}}", output_path)
+            )
+            for attempt in range(1, 3):
+                if isfile(output_path):
+                    os.remove(output_path)
+                label = f"FocusStack {join(folder, stack_folder)}, attempt {attempt}/2"
+                try:
+                    _run_stacker(command_line, log_path, label, emit, shell=True)
+                    with Image.open(output_path) as image:
+                        image.load()
+                except (RuntimeError, OSError, ValueError) as error:
+                    message = f"{label} failed: {error}"
+                    with open(log_path, "a", encoding="utf-8") as log:
+                        log.write(f"{message}\n")
+                    emit(f"{message}; log: {log_path}")
+                    if attempt == 2:
+                        raise RuntimeError(
+                            f"FocusStack failed for {join(folder, stack_folder)} "
+                            f"after 2 attempts; log: {log_path}: {error}"
+                        ) from error
+                    emit(f"Retrying FocusStack column: {join(folder, stack_folder)}")
+                else:
+                    os.replace(output_path, join(folder, stack_folder + ".jpg"))
+                    emit(f"FocusStack completed: {join(folder, stack_folder + '.jpg')}")
+                    break
