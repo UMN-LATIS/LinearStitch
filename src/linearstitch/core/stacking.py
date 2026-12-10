@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import shlex
 import statistics
 import subprocess
 from collections.abc import Callable
@@ -20,7 +21,7 @@ MessageCallback = Callable[[str], None]
 
 
 def _run_stacker(
-    command: str,
+    command: str | list[str],
     log_path: str,
     label: str,
     emit: MessageCallback,
@@ -28,9 +29,12 @@ def _run_stacker(
     shell: bool = False,
 ) -> None:
     """Keep process output on disk, including diagnostics from unsuccessful exits."""
-    emit(f"{label}; log: {log_path}\n{command}")
+    display_command = (
+        subprocess.list2cmdline(command) if isinstance(command, list) else command
+    )
+    emit(f"{label}; log: {log_path}\n{display_command}")
     with open(log_path, "a+b") as log:
-        log.write(f"\n[{datetime.now().astimezone().isoformat()}] {label}\n{command}\n".encode())
+        log.write(f"\n[{datetime.now().astimezone().isoformat()}] {label}\n{display_command}\n".encode())
         log.flush()
         output_start = log.tell()
         started = monotonic()
@@ -102,43 +106,49 @@ def stack_focus_stack(
     log_path = join(folder, "_focus-stack.log")
     for stack_folder in only_folders:
         focus_stack_install = settings.values["FocusStackInstall"]
-        input_path = ""
+        column_path = join(folder, stack_folder)
+        input_paths = sorted(
+            join(column_path, name)
+            for name in os.listdir(column_path)
+            if name.lower().endswith(".jpg") and isfile(join(column_path, name))
+        )
+        if not input_paths:
+            raise RuntimeError(f"No JPG inputs for FocusStack column: {column_path}")
         if settings.values["PruneBeforeStacking"]:
-            files = [
-                f
-                for f in os.listdir(folder + "/" + stack_folder)
-                if isfile(join(folder + "/" + stack_folder, f))
-            ]
-            files.sort()
-            only_jpegs = [jpg for jpg in files if jpg.lower().endswith(".jpg")]
-            if len(only_jpegs) < 1:
-                raise RuntimeError(f"No JPG inputs for FocusStack column: {join(folder, stack_folder)}")
-            file_sizes = [
-                os.path.getsize(folder + "/" + stack_folder + "/" + file)
-                for file in only_jpegs
-            ]
+            file_sizes = [os.path.getsize(path) for path in input_paths]
             median = statistics.median(file_sizes)
-            for file in only_jpegs:
-                if os.path.getsize(folder + "/" + stack_folder + "/" + file) >= median:
-                    input_path = input_path + ' "' + folder + "/" + stack_folder + "/" + file + '"'
-        else:
-            input_path = '"' + folder + "/" + stack_folder + "/" + '"' + "*[jJ][pP][gG]"
+            input_paths = [
+                path for path, size in zip(input_paths, file_sizes, strict=True) if size >= median
+            ]
 
         # A fresh temporary output prevents an earlier run from hiding a failed stack.
         with TemporaryDirectory(prefix=".focus-stack-", dir=folder) as temporary:
             output_path = join(temporary, stack_folder + ".jpg")
-            command_line = (
-                settings.values["FocusStackLaunchPath"]
-                .replace("{{Install}}", focus_stack_install)
-                .replace("{{folderPath}}", input_path)
-                .replace("{{outputPath}}", output_path)
-            )
+            # Parse before substitution so paths cannot become shell syntax.
+            tokens = shlex.shlex(settings.values["FocusStackLaunchPath"], posix=True)
+            tokens.whitespace_split = True
+            tokens.commenters = ""
+            if os.name == "nt":
+                tokens.escape = ""
+            command_line = []
+            for token in tokens:
+                if token in ("{{folderPath}}", "{{folderPath}}/*", "{{folderPath}}\\*"):
+                    command_line.extend(input_paths)
+                elif "{{folderPath}}" in token:
+                    raise ValueError(
+                        "FocusStack LaunchPath must use {{folderPath}} as a separate argument"
+                    )
+                else:
+                    command_line.append(
+                        token.replace("{{Install}}", focus_stack_install)
+                        .replace("{{outputPath}}", output_path)
+                    )
             for attempt in range(1, 3):
                 if isfile(output_path):
                     os.remove(output_path)
                 label = f"FocusStack {join(folder, stack_folder)}, attempt {attempt}/2"
                 try:
-                    _run_stacker(command_line, log_path, label, emit, shell=True)
+                    _run_stacker(command_line, log_path, label, emit)
                     with Image.open(output_path) as image:
                         image.load()
                 except (RuntimeError, OSError, ValueError) as error:

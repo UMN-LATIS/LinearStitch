@@ -14,12 +14,29 @@ On Windows, you'll similarly need to double click the icon and then click throug
 
 In order to use the built in FocusStack support, you'll need to download [FocusStack](https://github.com/PetteriAimonen/focus-stack) and place it in a folder on your computer. You'll need to follow the same steps above to authorize it.
 
+FocusStack saves commands, timestamps, exit codes, and combined stdout/stderr to
+`_focus-stack.log` in each core folder (appended across runs). Each column must
+produce a newly generated, decodable image before it is accepted. Failed columns
+are retried once; a second failure stops that core before stitching or archiving,
+while other queued cores continue. Existing stacked files are replaced only after
+a successful attempt. Zerene process output and exit codes are saved to
+`_zerene.log`; nonzero exits also stop the core.
+
 ## Rotation
 
 The packaged macOS app includes libvips for rotation (straightening the image). For other installations, you'll need [Libvips](https://www.libvips.org). On macOS, this can be installed via Brew. For Windows users, you should install the prebuilt version of the libvips website and save it in c:\vips-dev. If you understand dylibs on Windows and can explain a better way to do that, I'm all ears.
 
 ## Configuration
 The "Preferences" button allows you to set the input and output paths you'll be using. Be sure to set the path to FocusStack. 
+
+FocusStack receives a sorted list of explicit `.jpg` filenames (case-insensitive)
+on both macOS and Windows, with the same median-size filter when pruning is enabled.
+Its launch template is an executable and arguments, not a shell command: shell
+expansion, pipes, and redirection are not supported. Keep `{{folderPath}}` as a
+separate argument (with or without quotes); it expands into the selected filenames.
+The legacy `"{{folderPath}}/"*` form is also accepted, but no wildcard is needed.
+Paths supplied through `{{Install}}` and `{{outputPath}}` retain spaces and
+Windows backslashes.
 
 Before stitching each core (after stacking, if enabled), LinearStitch checks for
 gaps in numbered JPG filenames, such as `0001.jpg`, `0003.jpg`. If a gap is
